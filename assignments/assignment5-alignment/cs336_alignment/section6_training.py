@@ -38,7 +38,7 @@ def train_rollout_batch(model, tokenizer, optimizer, prompts, responses, ground_
     for start in range(0,len(responses),train_batch_size):
         end = start+train_batch_size
         loss, metadata = train_util.grpo_train_step(
-            model,tokenizer,optimizer,accumulation_steps,max_grad_norm,reward_fn,
+            model,tokenizer,optimizer,train_batch_size//accumulation_steps,max_grad_norm,reward_fn,
             prompts[start:end],responses[start:end],ground_truths[start:end],group_size,
             importance_reweighting_method=method,
             old_log_probs=old[start:end] if old is not None else None,cliprange=cliprange)
@@ -146,12 +146,17 @@ def run_offpolicy_training(model_id, prompt_name, train_path, val_path, sampling
         raise ValueError("The controlled Section 6 matrix uses standard GRPO advantages and sequence normalization.")
     if training.train_batch_size % sampling.group_size or sampling.rollout_batch_size % training.train_batch_size:
         raise ValueError("Training minibatches must preserve complete groups.")
+    if training.gradient_accumulation_steps < 1 or training.train_batch_size % training.gradient_accumulation_steps:
+        raise ValueError("Microbatch size must be positive and divide the optimizer batch.")
     random.seed(seed);np.random.seed(seed);torch.manual_seed(seed)
     started = time.perf_counter()
     config = {"model_id":model_id,"system_prompt":prompt_name,"sampling":asdict(sampling),
               "training":asdict(training),"seed":seed,"validation_seed":0,
               "importance_reweighting_method":method,"cliprange":cliprange,
               "optimizer_updates_per_inference_batch":sampling.rollout_batch_size//training.train_batch_size,
+              "microbatch_size":training.gradient_accumulation_steps,
+              "accumulation_passes_per_update":training.train_batch_size//training.gradient_accumulation_steps,
+              "gradient_accumulation_steps_semantics":"legacy_response_microbatch_size",
               "experiment":experiment_config,"final_diagnostic_samples":final_samples}
     dump(root/"run_config.json",config)
     prompt_text = (Path(__file__).parent/"prompts"/f"{prompt_name}.prompt").read_text()
@@ -207,7 +212,7 @@ def run_offpolicy_training(model_id, prompt_name, train_path, val_path, sampling
                     file.write(json.dumps(row,allow_nan=False)+"\n")
             before = time.perf_counter()
             metrics = train_rollout_batch(model,tokenizer,optimizer,repeated_prompts,responses,repeated_ground,
-                sampling.group_size,training.train_batch_size,training.gradient_accumulation_steps,
+                sampling.group_size,training.train_batch_size,training.train_batch_size//training.gradient_accumulation_steps,
                 training.max_grad_norm,reward_fn,method,cliprange,optimizer_log)
             training_seconds = time.perf_counter()-before
             timing["generation"] += generation

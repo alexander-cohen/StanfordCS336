@@ -17,7 +17,7 @@ def test_whole_rollout_scores_are_frozen_before_32_optimizer_updates(monkeypatch
         assert current.version==0
         return cached
     def step(model,tokenizer,optimizer,accumulation,max_norm,reward,prompts,responses,answers,group_size,**kwargs):
-        assert accumulation==2 and len(responses)==group_size==8
+        assert accumulation==4 and len(responses)==group_size==8
         if method!="none":
             start=model.version*8
             torch.testing.assert_close(kwargs["old_log_probs"],original[start:start+8])

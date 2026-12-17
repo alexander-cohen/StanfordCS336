@@ -78,7 +78,8 @@ def get_response_log_probs(
     outputs = model(input_ids)
     logits = outputs.logits  # Shape: [batch_size, sequence_length, vocab_size]
 
-    log_probs = F.log_softmax(logits, dim=-1)
+    # Preserve sub-bfloat16 changes in importance ratios (GSPO epsilon=3e-4).
+    log_probs = F.log_softmax(logits.float(), dim=-1)
     target_log_probs = torch.gather(log_probs, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
     out_dict = {"log_probs": target_log_probs}
 
@@ -142,20 +143,29 @@ def compute_group_normalized_rewards_grpo(
     - min_reward_per_rollout
     """
 
-    if baseline != "mean":
-        raise NotImplementedError(f"Recieved baseline = {baseline}, not implemented")
-    if advantage_normalizer != "std":
-        raise NotImplementedError(f"Recieved advantage normalizer = {advantage_normalizer}, not implemented")
+    if baseline not in ("mean", "none"):
+        raise ValueError(f"Unknown baseline: {baseline}")
+    if advantage_normalizer not in ("std", "none", "mean"):
+        raise ValueError(f"Unknown advantage normalizer: {advantage_normalizer}")
+    if raw_rewards.ndim != 1 or group_size < 1 or len(raw_rewards) == 0:
+        raise ValueError("Rewards must be a nonempty vector and group size positive.")
+    if advantage_eps <= 0:
+        raise ValueError("advantage_eps must be positive.")
 
     batch_size = len(raw_rewards)
-    assert(batch_size % group_size == 0)
+    if batch_size % group_size:
+        raise ValueError("Reward count must be divisible by group size.")
     num_prompts = batch_size // group_size
     
     # reshape into a matrix with prompts vs. group
     rewards_mat = raw_rewards.reshape(num_prompts, group_size) 
     mean = torch.mean(rewards_mat, dim=1, keepdim = True)
-    std = torch.std(rewards_mat, dim=1, keepdim = True)
-    normalized = (rewards_mat - mean) / (std+advantage_eps)
+    std = torch.std(rewards_mat, dim=1, keepdim=True) if group_size > 1 else torch.zeros_like(mean)
+    normalized = rewards_mat - mean if baseline == "mean" else rewards_mat
+    if advantage_normalizer == "std":
+        normalized = normalized / (std + advantage_eps)
+    elif advantage_normalizer == "mean":
+        normalized = normalized / (mean + advantage_eps)
 
     metadata = {
         "reward_mean_per_rollout": mean,
@@ -197,16 +207,9 @@ def compute_policy_gradient_loss(
     metadata: Dictionary of diagnostic tensors, such as clipping statistics.
     """
 
-    ## For now, assume no importance reweighting and ignore old-log-prob and clipping arguments
-    assert(importance_reweighting_method == "none")
-    assert(old_log_probs == None)
-    assert(cliprange == None)
-    assert (response_mask == None)
-
-    batch_size = len(raw_rewards_or_advantages)
-    per_token_loss = -policy_log_probs * raw_rewards_or_advantages.reshape(batch_size, 1) 
-    
-    return per_token_loss, {}
+    from .offpolicy import policy_gradient_loss
+    return policy_gradient_loss(raw_rewards_or_advantages, policy_log_probs,
+        importance_reweighting_method, old_log_probs, cliprange, response_mask)
 
 
 def aggregate_loss_across_microbatch_sequence(
@@ -233,6 +236,22 @@ def aggregate_loss_across_microbatch_sequence(
     return per_sequence_loss.mean()
 
 
+def aggregate_loss_across_microbatch(
+        per_token_policy_gradient_loss: torch.Tensor,
+        mask: torch.Tensor,
+        loss_normalization: Literal["sequence", "constant"] = "sequence",
+        normalization_constant: int | None = None,
+) -> torch.Tensor:
+    """Aggregate a microbatch; constant normalization uses the full-batch Z."""
+    if loss_normalization == "sequence":
+        return aggregate_loss_across_microbatch_sequence(per_token_policy_gradient_loss, mask)
+    if loss_normalization == "constant":
+        if normalization_constant is None or normalization_constant <= 0:
+            raise ValueError("Constant normalization requires a positive full-batch normalizer.")
+        return (per_token_policy_gradient_loss * mask).sum() / normalization_constant
+    raise ValueError(f"Unknown loss normalization: {loss_normalization}")
+
+
 def grpo_train_step(
         model: PreTrainedModel,
         tokenizer: PreTrainedTokenizer,
@@ -251,111 +270,128 @@ def grpo_train_step(
         old_log_probs: torch.Tensor | None = None,
         cliprange: float | None = None,
         loss_normalization: Literal["sequence", "constant"] = "sequence",
-        normalization_constant: int | None = None
-) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
+        normalization_constant: int | None = None,
+        *,
+        prune_zero_advantages: bool = True,
+) -> tuple[torch.Tensor, dict]:
+    """Take one on-policy optimizer step for GRPO, Dr. GRPO, RFT, or MaxRL.
+
+    The historical gradient_accumulation_steps argument is a response
+    microbatch size in this codebase. Keep that meaning for existing normal
+    training callers. Off-policy callers convert their accumulation count to
+    a response microbatch size before calling this shared optimizer step.
+    Zero-advantage responses are skipped without changing
+    the original full-batch loss denominator. Pruning reduces forward passes;
+    it does not increase the weight of the retained responses.
+
+    Token entropy is measured over response tokens actually passed through the
+    model. With pruning enabled this means nonzero-advantage responses. An
+    empty active set reports entropy=None, rather than a fictitious zero.
     """
-    Perform one optimizer step using gradient accumulation over rollout microbatches.
-    Currently supports the standard on-policy GRPO configuration with sequence normalization.
-
-    Args:
-    model: HuggingFace model to train.
-    tokenizer: Tokenizer for the prompt and response strings.
-    optimizer: Optimizer for the model.
-    gradient_accumulation_steps: Number of equal-sized microbatches per optimizer step.
-    max_grad_norm: Optional gradient norm limit, applied after accumulation.
-    reward_fn: Scores each rollout against its ground truth.
-    repeated_prompts: (rollout_batch_size,) list, with each prompt repeated group_size times.
-    rollout_responses: (rollout_batch_size,) list of sampled responses.
-    repeated_ground_truths: (rollout_batch_size,) list of corresponding ground truths.
-    group_size: Number of responses per prompt. Groups must be contiguous.
-    baseline: Baseline method passed to the reward normalization helper.
-    advantage_eps: Small constant for reward normalization.
-    advantage_normalizer: Advantage normalization method.
-    importance_reweighting_method: Policy loss reweighting method.
-    old_log_probs: Optional (rollout_batch_size, sequence_length) tensor of rollout log probabilities.
-    cliprange: Optional clipping parameter for the policy loss.
-    loss_normalization: Loss aggregation method. Currently supports "sequence".
-    normalization_constant: Reserved for constant loss normalization.
-
-    Returns:
-    loss: Detached scalar tensor containing the accumulated batch loss.
-    metadata: Reward statistics, loss diagnostics, and gradient norm before clipping.
-
-    """
-    rollout_batch_size = len(rollout_responses)
-    assert(rollout_batch_size % group_size == 0)
-    assert(importance_reweighting_method == "none")
-    assert(old_log_probs == None)
-    assert(cliprange == None)
-    assert(loss_normalization == "sequence")
-    assert(normalization_constant == None)
-    n_prompts_per_rollout_batch = rollout_batch_size // group_size
+    batch_size = len(rollout_responses)
+    if batch_size == 0 or not (len(repeated_prompts) == len(repeated_ground_truths) == batch_size):
+        raise ValueError("Prompts, responses, and answers must have the same nonzero length.")
+    if group_size < 1 or batch_size % group_size:
+        raise ValueError("Batch size must be divisible by group size.")
+    if gradient_accumulation_steps < 1 or batch_size % gradient_accumulation_steps:
+        raise ValueError("Microbatch size must be positive and divide the full batch size.")
+    if importance_reweighting_method not in ("none", "noclip", "grpo", "gspo"):
+        raise ValueError("Unknown importance reweighting method.")
+    if importance_reweighting_method != "none" and old_log_probs is None:
+        raise ValueError("Off-policy importance weighting requires frozen sampling-policy log probabilities.")
+    if loss_normalization not in ("sequence", "constant"):
+        raise ValueError(f"Unknown loss normalization: {loss_normalization}")
+    if loss_normalization == "constant" and (normalization_constant is None or normalization_constant <= 0):
+        raise ValueError("Constant normalization requires a positive full-batch normalizer.")
 
     device = next(model.parameters()).device
-
-    ## get rewards from rollouts
-    raw_rewards, rewards_metadata = compute_rollout_rewards(reward_fn, rollout_responses, repeated_ground_truths, device)
-    raw_rewards = raw_rewards.to(device)
-
-    ## get group normalized rewards
-    advantages, advantages_metadata = compute_group_normalized_rewards_grpo(raw_rewards, group_size, baseline, advantage_eps, advantage_normalizer)
-    advantages = advantages.to(device)
-
-    ## get tokenization of prompts and responses
-    tokenization_res = tokenizer_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
-    input_ids, labels, response_mask = tokenization_res.values()
-    input_ids = input_ids.to(device)
-    labels = labels.to(device)
-    response_mask = response_mask.to(device)
-
-    ## compute gradient over several microbatches
-    microbatch_size = rollout_batch_size // gradient_accumulation_steps
-
-    ## Zero out grads before the microbatch
+    raw_rewards, rewards_metadata = compute_rollout_rewards(
+        reward_fn, rollout_responses, repeated_ground_truths, device,
+    )
+    advantages, advantages_metadata = compute_group_normalized_rewards_grpo(
+        raw_rewards, group_size, baseline, advantage_eps, advantage_normalizer,
+    )
+    # Tokenize the original batch so pruning cannot alter response masks.
+    tokens = tokenizer_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+    input_ids = tokens["input_ids"].to(device)
+    labels = tokens["labels"].to(device)
+    response_mask = tokens["response_mask"].to(device)
+    if old_log_probs is not None:
+        if old_log_probs.ndim != 2 or old_log_probs.shape[0] != batch_size or old_log_probs.shape[1] < labels.shape[1]:
+            raise ValueError("Sampling-policy log probabilities must align with this response batch.")
+        old_log_probs = old_log_probs[:, :labels.shape[1]].detach().to(device)
+    active = torch.nonzero(advantages != 0, as_tuple=True)[0]
+    retained = active if prune_zero_advantages else torch.arange(batch_size, device=device)
+    microbatch_size = gradient_accumulation_steps
+    accumulation_passes = batch_size // microbatch_size
     optimizer.zero_grad(set_to_none=True)
+    accumulated_loss = torch.zeros((), device=device, dtype=torch.float32)
+    entropy_sum = torch.zeros((), device=device, dtype=torch.float32)
+    entropy_token_count = response_mask[retained].sum()
+    forwards = 0
+    policy_metadata = {}
+    policy_parts = []
 
-
-    accumulated_loss = 0 
-    for i in range(0, rollout_batch_size, gradient_accumulation_steps):
-        start = i 
-        end = min(i + gradient_accumulation_steps, rollout_batch_size)
-        microbatch_size = end - start
-
-        input_ids_microbatch = input_ids[start:end,:]
-        labels_microbatch = labels[start:end,:]
-        advantages_microbatch = advantages[start:end]
-        response_mask_microbatch = response_mask[start:end,:]
-
-        ## Run a forward pass on this microbatch
-        policy_log_prob_microbatch = get_response_log_probs(model, input_ids_microbatch, labels_microbatch, return_token_entropy=False)["log_probs"]
-
-        ## Compute the policy gradient loss against this microbatch
-        per_token_policy_gradient_loss, policy_gradient_loss_metadata = compute_policy_gradient_loss(advantages_microbatch, policy_log_prob_microbatch, "none", response_mask=None)
-
-        ## Compute full loss 
-        loss = aggregate_loss_across_microbatch_sequence(per_token_policy_gradient_loss, response_mask_microbatch)
-
-        ## In the computation of the loss, we divide by the total number of tokens seen
-        ## In this computation that will be a factor of 1 / (microbatch_size)
-        ## We multiply to get an overall factor of 1 / (rollout_batch_size)
-        loss *=  (microbatch_size / rollout_batch_size)
-        accumulated_loss += loss.detach()
-
-        ## Perform backward pass    
+    for start in range(0, len(retained), microbatch_size):
+        indices = retained[start:start + microbatch_size]
+        mask = response_mask[indices]
+        input_ids_microbatch = input_ids[indices]
+        labels_microbatch = labels[indices]
+        stats = get_response_log_probs(model, input_ids_microbatch, labels_microbatch, return_token_entropy=True)
+        # Drop the unused entropy autograd branch before backward: the metric
+        # must not retain a second full-vocabulary graph between microbatches.
+        entropy_sum += (stats.pop("token_entropy").detach().float() * mask).sum()
+        per_token_loss, policy_metadata = compute_policy_gradient_loss(
+            advantages[indices], stats["log_probs"], importance_reweighting_method,
+            old_log_probs[indices] if old_log_probs is not None else None,
+            cliprange, mask,
+        )
+        if policy_metadata:
+            policy_parts.append(policy_metadata)
+        loss = aggregate_loss_across_microbatch(
+            per_token_loss, mask, loss_normalization, normalization_constant,
+        )
+        if loss_normalization == "sequence":
+            loss = loss * (len(indices) / batch_size)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("Non-finite policy gradient loss.")
+        # For constant normalization, each chunk already uses global Z.
+        accumulated_loss += loss.detach().float()
         loss.backward()
+        forwards += 1
 
-    total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-
-    ## Update weights
+    if len(retained) == 0:
+        # A dense zero-gradient LM step still updates Adam momentum and weight
+        # decay. Materialize those zero gradients so pruning preserves that
+        # behavior, rather than silently skipping the optimizer update.
+        for parameter in model.parameters():
+            if parameter.requires_grad:
+                parameter.grad = torch.zeros_like(parameter)
+    total_norm = torch.nn.utils.clip_grad_norm_(
+        model.parameters(), max_grad_norm if max_grad_norm is not None else float("inf"),
+    )
+    if not torch.isfinite(total_norm):
+        raise FloatingPointError("Non-finite policy gradient norm.")
+    if policy_parts:
+        from .offpolicy import combine_policy_metadata
+        policy_metadata = combine_policy_metadata(policy_parts)
     optimizer.step()
-    optimizer.zero_grad()
-
-    metadata = {}
-    metadata["rewards_metadata"] = rewards_metadata
-    metadata["advantages_metadata"] = advantages_metadata
-    metadata["policy_gradient_loss_metadata"] = policy_gradient_loss_metadata
-
-    metadata["grad_norm"] = total_norm
-    return accumulated_loss, metadata
-
-
+    optimizer.zero_grad(set_to_none=True)
+    token_count = int(entropy_token_count.item())
+    reward_groups = raw_rewards.reshape(-1, group_size)
+    mixed_groups = reward_groups.amax(dim=1) != reward_groups.amin(dim=1)
+    return accumulated_loss, {
+        "rewards_metadata": rewards_metadata,
+        "advantages_metadata": advantages_metadata,
+        "policy_gradient_loss_metadata": policy_metadata,
+        "grad_norm": total_norm,
+        "train/token_entropy": entropy_sum / token_count if token_count else None,
+        "train/token_entropy_scope": "nonzero_advantage_responses" if prune_zero_advantages else "all_responses",
+        "train/entropy_token_count": token_count,
+        "train/active_response_fraction": len(active) / batch_size,
+        "train/mixed_reward_group_fraction": mixed_groups.float().mean(),
+        "train/pruned_response_count": batch_size - len(retained),
+        "train/forward_microbatches": forwards,
+        "train/microbatch_size": microbatch_size,
+        "train/gradient_accumulation_steps": accumulation_passes,
+    }

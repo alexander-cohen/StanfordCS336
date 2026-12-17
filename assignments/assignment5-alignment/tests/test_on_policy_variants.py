@@ -28,7 +28,7 @@ def step(model, optimizer, algorithm="grpo", accumulation=2, prune=True, values=
         value = dict(zip(["a", "b", "c", "d"], values))[response]
         return {"reward": value, "answer_reward": value, "format_reward": 1.0}
     return train_util.grpo_train_step(
-        model, Tokenizer(), optimizer, accumulation, None, reward,
+        model, Tokenizer(), optimizer, 4 // accumulation if accumulation > 0 and 4 % accumulation == 0 else accumulation, None, reward,
         ["P"] * 4, ["a", "b", "c", "d"], ["1"] * 4, 2,
         **training_loop.algorithm_settings(algorithm, 4, 8),
         prune_zero_advantages=prune,
@@ -87,5 +87,24 @@ def test_maxrl_all_zero_groups_have_finite_zero_advantages():
 @pytest.mark.parametrize("accumulation", [0, 3, 8])
 def test_invalid_accumulation_count_is_rejected(accumulation):
     model = Model()
-    with pytest.raises(ValueError, match="Accumulation steps"):
+    with pytest.raises(ValueError, match="Microbatch size"):
         step(model, torch.optim.SGD(model.parameters(), lr=0.01), accumulation=accumulation)
+
+
+def test_normal_training_argument_keeps_response_microbatch_meaning():
+    normal, dense = Model(), Model()
+    results = []
+    def reward(response, truth):
+        value = int(response in ("a", "c"))
+        return {"reward": value, "answer_reward": value, "format_reward": 1.0}
+    for model, microbatch in ((normal, 1), (dense, 4)):
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.03)
+        results.append(train_util.grpo_train_step(
+            model, Tokenizer(), optimizer, microbatch, None, reward,
+            ["P"] * 4, ["a", "b", "c", "d"], ["1"] * 4, 2))
+    assert normal.forward_batches == [1, 1, 1, 1]
+    assert dense.forward_batches == [4]
+    assert results[0][1]["train/microbatch_size"] == 1
+    assert results[0][1]["train/gradient_accumulation_steps"] == 4
+    torch.testing.assert_close(results[0][0], results[1][0])
+    torch.testing.assert_close(normal.table, dense.table)

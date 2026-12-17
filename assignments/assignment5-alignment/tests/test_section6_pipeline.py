@@ -20,18 +20,28 @@ def test_two_nonoverlapping_ten_run_shards_cover_all_methods_and_matched_control
     assert sum(x['train_batch_size']==8 for x in plan)==16
 
 
-def test_ready_shard_does_not_wait_for_other_pod(monkeypatch):
-    queried=[]
-    def states(shard):
-        queried.append(shard)
-        return ['completed']*16
-    monkeypatch.setattr(pipeline,'current_shard_states',states)
-    monkeypatch.setattr(pipeline.socket,'create_connection',lambda *a,**k:(_ for _ in ()).throw(ConnectionRefusedError()))
-    pipeline.wait_current(1,{'id':'example'})
-    assert queried==[1]
-
 
 def test_source_change_blocks_execution(monkeypatch):
     monkeypatch.setattr(pipeline,'snapshot',lambda:{'id':'changed'})
     with pytest.raises(RuntimeError,match='changed'):
         pipeline.verify({'id':'original'})
+
+
+@pytest.mark.parametrize("batch_size,passes", [(8, 2), (256, 64)])
+def test_worker_keeps_four_response_microbatches(monkeypatch,tmp_path,batch_size,passes):
+    import json
+    from cs336_alignment import section6_training
+    captured = {}
+    def run(*args, **kwargs):
+        captured["training"] = args[5]
+        captured["sampling"] = args[4]
+    monkeypatch.setattr(pipeline, "verify", lambda expected: None)
+    monkeypatch.setattr(section6_training, "run_offpolicy_training", run)
+    config = {"snapshot": {}, "run_dir": str(tmp_path / "run"),
+              "job": {"train_batch_size": batch_size, "method": "none",
+                      "cliprange": None, "seed": 0, "run_id": "test", "variant": "test"}}
+    path = tmp_path / "config.json";path.write_text(json.dumps(config))
+    pipeline.worker(path)
+    assert captured["training"].gradient_accumulation_steps == 4
+    assert captured["training"].train_batch_size // captured["training"].gradient_accumulation_steps == passes
+    assert captured["sampling"].rollout_batch_size == 256

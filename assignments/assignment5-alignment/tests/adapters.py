@@ -235,11 +235,9 @@ def run_aggregate_loss_across_microbatch(
             A scalar containing the average loss. Make sure you can later call
             backward on this loss.
     """
-    if loss_normalization == "sequence":
-        return cs336_alignment.train_util.aggregate_loss_across_microbatch_sequence(
-            per_token_policy_gradient_loss, mask
-        )
-    raise NotImplementedError(f"Loss normalization {loss_normalization!r} is not implemented")
+    return cs336_alignment.train_util.aggregate_loss_across_microbatch(
+        per_token_policy_gradient_loss, mask, loss_normalization, normalization_constant
+    )
 
 
 def run_grpo_train_step(

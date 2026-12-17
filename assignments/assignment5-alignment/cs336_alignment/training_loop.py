@@ -62,7 +62,8 @@ class TrainingHyperparameters:
     num_rollout_steps: int = 200 
 
     train_batch_size: int = 256 # sample as rollout_batch_size for on-policy RL 
-    gradient_accumulation_steps: int = 16 # size of microbatch
+    gradient_accumulation_steps: int = 16 # historical name: response microbatch size
+    algorithm: Literal["grpo", "grpo_constant", "dr_grpo", "rft", "maxrl"] = "grpo"
 
     ## AdamW parameters
     learning_rate: float = 1e-5 # learning rate for optimizer
@@ -74,9 +75,31 @@ class TrainingHyperparameters:
     # perform validation after this many rollout steps 
     steps_to_validation: int = 10 
     n_val_examples: int = 1024 # number of samples to use for validation 
+    validation_batch_size: int = 32 # number of validation prompts per vLLM request
 
     # log (some) training rollouts after this many steps
     steps_to_log_training_rollouts: int = 40
+
+
+ALGORITHMS = {
+    "grpo": ("mean", "std", "sequence"),
+    "grpo_constant": ("mean", "std", "constant"),
+    "dr_grpo": ("mean", "none", "constant"),
+    "rft": ("none", "none", "constant"),
+    "maxrl": ("mean", "mean", "constant"),
+}
+
+
+def algorithm_settings(name, batch_size, max_tokens):
+    if name not in ALGORITHMS:
+        raise ValueError(f"Unknown algorithm: {name}")
+    baseline, normalizer, loss = ALGORITHMS[name]
+    return {
+        "baseline": baseline,
+        "advantage_normalizer": normalizer,
+        "loss_normalization": loss,
+        "normalization_constant": batch_size * max_tokens if loss == "constant" else None,
+    }
 
 
 def run_rl_rollout():
@@ -90,8 +113,86 @@ def run_rl_rollout():
 def extract_answer_gsm8k(answer):
     return answer.split("#### ")[-1]
 
-def perform_validation():
-    pass
+def completion_statistics(completions, tokenizer=None):
+    """Measure generated-token lengths, falling back to text tokenization."""
+    lengths = []
+    for completion in completions:
+        tokens = getattr(completion, "token_ids", None)
+        if tokens is None or (not tokens and completion.text):
+            if tokenizer is None:
+                raise ValueError("Response lengths need token_ids or a tokenizer.")
+            tokens = tokenizer.encode(completion.text, add_special_tokens=False)
+        lengths.append(len(tokens))
+    count = len(completions)
+    if count == 0:
+        raise ValueError("Completion statistics require at least one response.")
+    return {
+        "mean_response_length": sum(lengths) / count,
+        "truncation_rate": sum(
+            getattr(c, "finish_reason", None) == "length" for c in completions
+        ) / count,
+    }
+
+
+def json_value(value):
+    """Convert numerical logging values without retaining computation graphs."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {key: json_value(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [json_value(item) for item in value]
+    return value
+
+
+def perform_validation(
+        vllm_server,
+        validation_data: list[dict[str, str]],
+        system_prompt_text: str,
+        sampling_params: dict,
+        reward_fn: Callable[[str, str], dict[str, float]],
+        batch_size: int = 32,
+        tokenizer=None,
+        validation_seed: int | None = None,
+) -> dict[str, float | int]:
+    """Score one sampled answer per question using already-synced vLLM weights.
+
+    Retain the training temperature and token limit. An explicit validation
+    seed can keep evaluation decoding fixed across training seeds. Generation
+    runs on the inference server; validation does not call backward or an optimizer.
+    """
+    if not validation_data:
+        raise ValueError("Validation data must contain at least one example.")
+    if batch_size < 1:
+        raise ValueError("Validation batch size must be positive.")
+
+    prompts = [system_prompt_text.format(question=p["question"]) for p in validation_data]
+    validation_sampling_params = {**sampling_params, "n": 1}
+    if validation_seed is not None:
+        validation_sampling_params["seed"] = validation_seed
+    completions = vllm_server.generate_completions(
+        prompts, validation_sampling_params, batch_size=batch_size
+    )
+    if len(completions) != len(validation_data):
+        raise RuntimeError("Validation expected exactly one completion per question.")
+
+    rewards = [
+        reward_fn(completion.text, extract_answer_gsm8k(example["answer"]))
+        for completion, example in zip(completions, validation_data)
+    ]
+    count = len(validation_data)
+    return {
+        "val/pass@1": sum(float(r["answer_reward"]) for r in rewards) / count,
+        "val/mean_reward": sum(float(r["reward"]) for r in rewards) / count,
+        "val/mean_format_reward": sum(float(r["format_reward"]) for r in rewards) / count,
+        "val/num_examples": count,
+        **({
+            f"val/{key}": value
+            for key, value in completion_statistics(completions, tokenizer).items()
+        } if tokenizer is not None or all(getattr(c, "token_ids", None) is not None for c in completions) else {}),
+    }
 
 def run_training_loop(
         model_id_or_dir, 
@@ -233,7 +334,10 @@ def run_training_loop(
             repeated_prompts,
             rollouts,
             repeated_gt_answers, 
-            sampling_hyperparameters.group_size
+            sampling_hyperparameters.group_size,
+            **(algorithm_settings(training_hyperparameters.algorithm,
+                len(rollouts), sampling_hyperparameters.sampling_max_tokens)
+               if training_hyperparameters.algorithm != "grpo" else {}),
         )
 
         wandb_run.log({"train/accumulated-loss": acc_loss}, step=it)
